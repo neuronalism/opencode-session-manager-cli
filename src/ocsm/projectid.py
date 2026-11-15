@@ -274,6 +274,14 @@ def resolve_project(directory: str | Path) -> ResolvedProject:
 
 def relative_subpath(project_directory: str, location: str) -> str:
     """``subpath``: location relative to the resolved worktree root, forward
-    slashes, ``"."`` at the root itself (session.ts:308, transfer.ts:80-82)."""
+    slashes, ``""`` at the root itself (session.ts:308, transfer.ts:80-82).
+
+    OpenCode runs on Bun, whose ``path.relative(a, a)`` returns ``""`` — not
+    ``"."`` like Node — and the 2.x session list filters ``session_v2.path``
+    by exact equality with the client-computed subpath (``""`` at the project
+    root). Storing ``"."`` therefore hides the session from the TUI/desktop
+    picker, so Python's ``os.path.relpath`` result (``"."``) must be mapped
+    to the Bun form (2026-11-15 compatibility audit, OpenCode 2.2.6).
+    """
     rel = os.path.relpath(os.path.abspath(location), os.path.abspath(project_directory))
-    return to_storage_path(rel)
+    return "" if rel == "." else to_storage_path(rel)

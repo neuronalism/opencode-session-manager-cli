@@ -63,7 +63,7 @@ OpenCode's own delete.
 ## Core Conventions
 
 - **Project identity** (`projectid.resolve_project`) replicates `Project.resolve`: realpath → nearest `.git`/`.hg` marker → git: `origin` remote URL (`sha1("git-remote:host/path")`, host lowercased, `.git`/trailing `/` stripped) > cached `<git-common-dir>/opencode` file > first root commit > `"global"`; hg: cached file > first root node; plain dir: `sha1("directory:" + realpath)`. **Windows gotcha (validated against live rows): the `directory:` hash input uses the backslash native realpath** (`C:\Users\WH` → `afaaaff9…`), while DB columns always store forward slashes (`to_storage_path`). Never "fix" either side.
-- **Placement**: import/move recompute `project_id`/`directory`/`path` for the destination (`session/transfer.ts` semantics). `path` = location relative to the resolved worktree root, `"."` at the root. Message content is NOT rewritten (matches OpenCode's own move).
+- **Placement**: import/move recompute `project_id`/`directory`/`path` for the destination (`session/transfer.ts` semantics). `path` = location relative to the resolved worktree root, `""` at the root — OpenCode runs on Bun, whose `path.relative(a, a)` returns `""` (not Node's `"."`), and the 2.x session list filters `session_v2.path` by exact equality with the client-computed subpath, so `"."` hides sessions from the TUI/desktop picker (2026-11-15 audit, OpenCode 2.2.6). Message content is NOT rewritten (matches OpenCode's own move).
 - **Project registration**: writes that place sessions also `upsert_project` (insert identity row, on conflict only reconcile `vcs`) + `register_worktree_rows` (canonical + linked worktree with strategy `git`). Reads/filters only ever `resolve_project` (pure, no writes).
 - **`--from`/`--project` resolution**: exact `project.id` match first, otherwise treated as a directory and resolved purely.
 - **Todos**: v2 has NO todo table. The snapshot lives in the last `todowrite` tool part (`state.metadata.todos`); markdown exports derive it via `queries.latest_todos`.
@@ -103,5 +103,6 @@ afterwards (non-fatal on failure).
 
 ## Testing
 
+- Unit tests: `uv run python -I tests/test_projectid.py` (stdlib-only, no runner dependency; plain `test_*` functions with a `main()`).
 - Synthetic DB: `uv run python -I .zcode/make_test_db.py <out.db> [--scratch-dir <dir>]` (untracked helper; real column lists, two live-resolved projects, parent/child sessions, todowrite snapshot).
 - Real-scale E2E (temp copies ONLY — the real DB stays read-only, `mode=ro` + `VACUUM INTO`): `.zcode/integration_e2e.py` covers verify/list/export/etd/import/move/sync-dry-run, then `opencode --standalone session list` from project dirs proves visibility and project-id agreement with the real binary.
