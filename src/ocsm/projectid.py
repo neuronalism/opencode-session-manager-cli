@@ -1,24 +1,37 @@
 """Replication of OpenCode's ``Project.resolve`` identity algorithm.
 
-Ported from ``opencode-2.2.5/packages/core/src/project.ts`` (``Project.resolve``,
-``gitDiscover``, ``hgDiscover``). ocsm must derive the exact same project id
-OpenCode would, otherwise imported/moved sessions become invisible to the
-OpenCode session list (it filters ``session_v2.project_id`` by the live
-resolution of the current working directory).
+Ported from the OpenCode 2.4.5 sources at ``D:\\Code\\opencode-src\\latest``
+(``packages/core/src/project.ts``: ``Project.resolve``, ``gitDiscover``,
+``hgDiscover``; line numbers below are 2.4.5's). ocsm must derive the exact
+same project id OpenCode would, otherwise imported/moved sessions become
+invisible to the OpenCode session list (it filters ``session_v2.project_id``
+by the live resolution of the current working directory).
 
 Identity rules, in priority order for git repositories:
 
 1. ``origin`` remote URL  -> ``sha1("git-remote:" + host/pathname)`` where the
    host is lower-cased, a leading ``/`` and trailing ``.git``/``/`` are
-   stripped from the path (``project.ts:299-328``).
+   stripped from the path (``project.ts:331-359``).
 2. Cached id: the trimmed content of the ``opencode`` file inside the repo's
-   git *common* directory, when present (``project.ts:291-297``).
+   git *common* directory, when present and free of control characters
+   (``project.ts:322-330``).
 3. First root commit (sorted ``git rev-list --max-parents=0 HEAD``)
-   (``project.ts:330-333``).
-4. ``"global"`` literal when none of the above exist.
+   (``project.ts:361-364``).
+4. ``sha1("directory:" + realpath(canonical checkout))`` for an *unborn*
+   repository — none of the above exist (``project.ts:390``). OpenCode 2.4.3
+   replaced the earlier ``"global"`` literal with this (CHANGELOG v2.4.3,
+   "unborn git repository project IDs"), and ``session list`` in 2.4.5 only
+   shows sessions filed under the hash (verified with the binary).
 
-Mercurial repositories use the cached id or the first root changeset.
-Plain directories get ``sha1("directory:" + realpath)`` (``project.ts:435-440``).
+Mercurial repositories use the cached id or the first root changeset, falling
+back to the worktree's directory hash (``project.ts:433``). Plain directories
+get ``sha1("directory:" + realpath)`` (``project.ts:476-480``).
+
+A path-derived id (rules 1-4 without a remote, commit or cached id, and every
+plain directory) follows the folder: OpenCode hashes the path, so a moved or
+renamed folder is a *new* project there, and :mod:`ocsm.cmd_move` re-files its
+sessions under the new hash. Pinning an id needs the ``opencode`` cache file
+(rule 2), which OpenCode reads but never writes.
 
 One Windows subtlety proven against a real database: the ``directory:`` hash
 input uses the **native-separator realpath** (``C:\\Users\\WH`` →
@@ -39,9 +52,8 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-PROJECT_GLOBAL = "global"
-
 _SCP_LIKE = re.compile(r"^([^@/:]+@)?([^/:]+):(.+)$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -70,7 +82,7 @@ def to_storage_path(path: str | Path) -> str:
 
 
 def _normalize_remote(value: str) -> str | None:
-    """``url()``/``parts()`` from project.ts:307-328.
+    """``url()``/``parts()`` from project.ts:338-359.
 
     Parses remote URLs the same way Node's ``URL.parse`` does: real URLs use
     hostname/pathname (``file:`` remotes yield no identity), anything else
@@ -149,22 +161,31 @@ def _run_hg(worktree: str, *args: str) -> str | None:
 
 
 def _cached_id(store_dir: str) -> str | None:
-    """Id cached in ``<store>/opencode`` (project.ts:291-297)."""
+    """Id cached in ``<store>/opencode`` (project.ts:322-330): the trimmed
+    file content, unless empty or holding control characters (a corrupt id)."""
     try:
         text = Path(store_dir, "opencode").read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
-    return text or None
+    if not text or _CONTROL.search(text):
+        return None
+    return text
+
+
+def path_identity(directory: str) -> str:
+    """``directoryID`` (project.ts:146): OpenCode files a location that yields
+    no VCS identity under the hash of its own native realpath."""
+    return sha1_hex(f"directory:{os.path.realpath(os.path.abspath(directory))}")
 
 
 def _native(path: str | None) -> str | None:
     """git prints forward-slash paths; Node's ``path.resolve`` normalizes them
-    to native separators (git.ts:227) — mirror that."""
+    to native separators (git.ts:222) — mirror that."""
     return os.path.abspath(path) if path else None
 
 
 def _git_identity(worktree: str) -> ResolvedProject:
-    # repo.discover: toplevel / git dir / common dir (git.ts:217-267).
+    # repo.discover: toplevel / git dir / common dir (git.ts:210-225).
     top = _native(_run_git(worktree, "rev-parse", "--show-toplevel")) or worktree
     git_dir = _native(_run_git(worktree, "rev-parse", "--absolute-git-dir"))
     common_dir = _native(_run_git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -183,14 +204,15 @@ def _git_identity(worktree: str) -> ResolvedProject:
             shas = sorted(line.strip() for line in roots.splitlines() if line.strip())
             if shas:
                 project_id = shas[0]
-    if project_id is None:
-        project_id = PROJECT_GLOBAL
 
     # canonical: the main checkout when resolving from a linked worktree
-    # (project.ts:350-356).
+    # (project.ts:381-385).
     canonical = top
     if git_dir and common_dir and not _same_path(git_dir, common_dir):
         canonical = _main_worktree(worktree) or top
+    if project_id is None:
+        # Unborn repository without a remote or cached id (project.ts:390).
+        project_id = path_identity(canonical)
 
     return ResolvedProject(
         id=project_id,
@@ -227,7 +249,9 @@ def _hg_identity(dot_hg: str) -> ResolvedProject:
             if nodes:
                 project_id = nodes[0]
     return ResolvedProject(
-        id=project_id or PROJECT_GLOBAL,
+        # hgDiscover: a repository without a cached id or root changeset is
+        # filed under the worktree's directory hash (project.ts:426-437).
+        id=project_id or path_identity(worktree),
         directory=worktree,
         canonical=worktree,
         vcs_type="hg",
@@ -264,7 +288,7 @@ def resolve_project(directory: str | Path) -> ResolvedProject:
     if marker is not None and os.path.basename(marker) == ".hg":
         return _hg_identity(marker)
     return ResolvedProject(
-        id=sha1_hex(f"directory:{native}"),
+        id=path_identity(native),
         directory=native,
         canonical=native,
         vcs_type=None,
@@ -274,14 +298,28 @@ def resolve_project(directory: str | Path) -> ResolvedProject:
 
 def relative_subpath(project_directory: str, location: str) -> str:
     """``subpath``: location relative to the resolved worktree root, forward
-    slashes, ``""`` at the root itself (session.ts:308, transfer.ts:80-82).
+    slashes, ``""`` at the root itself (session.ts:329, transfer.ts:100-102).
 
     OpenCode runs on Bun, whose ``path.relative(a, a)`` returns ``""`` — not
-    ``"."`` like Node — and the 2.x session list filters ``session_v2.path``
-    by exact equality with the client-computed subpath (``""`` at the project
-    root). Storing ``"."`` therefore hides the session from the TUI/desktop
+    ``"."`` like Node — and the TUI session picker lists ``project`` +
+    ``subpath`` with exact equality on ``session_v2.path`` (``""`` at the
+    project root). Storing ``"."`` therefore hides the session from the
     picker, so Python's ``os.path.relpath`` result (``"."``) must be mapped
-    to the Bun form (2026-11-15 compatibility audit, OpenCode 2.2.6).
+    to the Bun form (2026-11-15 compatibility audit, OpenCode 2.2.6; filter
+    re-checked against 2.4.5 ``session/store.ts:169``).
     """
     rel = os.path.relpath(os.path.abspath(location), os.path.abspath(project_directory))
     return "" if rel == "." else to_storage_path(rel)
+
+
+def subdirectory_of_checkout(resolved: ResolvedProject, location: str | Path) -> str | None:
+    """``location`` as a subpath of its checkout when it is a real subdirectory of
+    a VCS project (``"packages/app"``), else ``None``.
+
+    A checkout root — the main one or a linked worktree's — *is* the project
+    folder, and a plain directory is a project of its own, so neither is "a
+    subdirectory of a project". ``resolved`` is ``resolve_project(location)``.
+    """
+    if resolved.vcs_type is None:
+        return None
+    return relative_subpath(resolved.directory, os.path.realpath(os.path.abspath(os.fspath(location)))) or None

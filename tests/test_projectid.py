@@ -4,10 +4,11 @@ Run: ``uv run python -I tests/test_projectid.py``
 
 The root-case assertion pins the Bun reality of OpenCode's ``subpath``:
 OpenCode runs on Bun, where ``path.relative(a, a)`` returns ``""`` (Node
-returns ``"."``), and the 2.x session list filters ``session_v2.path`` by
-exact equality with the client-computed subpath — so a root session must
-store ``""``, never ``"."`` (verified against a live 2.2.6 database and its
-API; see the 2026-11-15 compatibility audit).
+returns ``"."``), and the TUI session picker lists ``project`` + ``subpath``
+with exact equality on ``session_v2.path`` (the ``opencode session list`` CLI
+filters by project only) — so a root session must store ``""``, never ``"."``
+(verified against a live 2.2.6 database and its API; see the 2026-11-15
+compatibility audit; filter re-checked against 2.4.5).
 """
 
 from __future__ import annotations

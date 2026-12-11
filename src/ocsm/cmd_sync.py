@@ -20,7 +20,9 @@ the v2 storage layer (:mod:`ocsm.queries`):
   ``delete_session_tree_full`` (recursive, whole subtree);
 - before any DB write the database is checkpointed and backed up
   (:func:`ocsm.queries.checkpoint_and_backup`); after a DB-changing sync the
-  database is verified (:func:`ocsm.queries.verify_database`);
+  database is verified (:func:`ocsm.queries.verify_database`); a database
+  carrying columns ocsm does not know is refused before anything moves, the
+  folder side included (:func:`ocsm.common.require_writable_schema`);
 - v1's ``substitute_paths`` logic is gone: v2 imports recompute the placement
   columns (``project_id``/``directory``/``path``) from the project registry,
   mirroring OpenCode's own transfer import.
@@ -37,7 +39,15 @@ from pathlib import Path
 import typer
 
 from ocsm import queries
-from ocsm.common import console, export_sessions, is_interactive, open_db
+from ocsm.common import (
+    console,
+    export_sessions,
+    is_interactive,
+    open_db,
+    quote_path,
+    refuse_subdirectory,
+    require_writable_schema,
+)
 from ocsm.db import get_connection
 from ocsm.format import format_timestamp
 from ocsm.projectid import resolve_project
@@ -419,6 +429,11 @@ def _pull_to_db(
     delete-first via ``delete_session_tree_full(recursive=False)`` — only the
     session's own rows go, its DB-side children survive, exactly like v1's
     ``replace_session``.
+
+    A pulled session goes back to the folder it was recorded in while that
+    folder still belongs to the project (:func:`ocsm.queries.recorded_home`),
+    so an older folder state comes back as it was instead of collapsing onto
+    the project root.
     """
     to_db_ids = set(diff["to_db"])
     imported: list[str] = []
@@ -426,6 +441,8 @@ def _pull_to_db(
     if not to_db_ids:
         return imported, skipped
 
+    resolve = queries.Resolver(queries.resolve_project)
+    registered: set[str] = set()
     parent_of = {
         sid: data["session"].get("parent_id")
         for sid, data in folder_sessions.items()
@@ -450,9 +467,17 @@ def _pull_to_db(
         payload: dict = {"session": session, "messages": data["messages"]}
         if data.get("blobs") is not None:
             payload["blobs"] = data["blobs"]
+        place_resolved, directory = queries.import_destination(
+            resolved, project_dir, session.get("directory"), resolve
+        )
+        if queries.comparable_path(directory) not in registered:
+            # OpenCode registers a worktree when a session is created in it; a session
+            # returning to one needs that row on a database that has lost it.
+            queries.resolve_and_register(conn, directory)
+            registered.add(queries.comparable_path(directory))
         if queries.session_row(conn, sid) is not None:
             queries.delete_session_tree_full(conn, sid, recursive=False)
-        queries.insert_session_tree(conn, payload, resolved=resolved, target_directory=project_dir)
+        queries.insert_session_tree(conn, payload, resolved=place_resolved, target_directory=directory)
         imported_now.add(sid)
         imported.append(sid)
     return imported, skipped
@@ -643,13 +668,19 @@ def _locate_project(ctx: typer.Context, project: str) -> tuple[Path, str]:
     """Resolve ``--project`` (a directory, or a project id) to (dir, project_id).
 
     A directory is resolved purely via :func:`ocsm.projectid.resolve_project`
-    (no registry writes). A project id is located through the ``project`` table
+    (no registry writes) and must be the project folder: its ``.opencode``
+    subfolder is the folder side of the sync, so a subdirectory of a git/hg
+    checkout is refused. A project id is located through the ``project`` table
     and its registered worktree is used as the project directory.
     """
     as_path = Path(project).expanduser()
     if as_path.is_dir():
         project_dir = as_path.resolve()
-        return project_dir, resolve_project(project_dir).id
+        resolved = resolve_project(project_dir)
+        refuse_subdirectory("--project", project_dir, resolved, [
+            f"To sync the project:  ocsm sync project --project {quote_path(resolved.directory)}",
+        ])
+        return project_dir, resolved.id
     conn = open_db(ctx)
     try:
         for row in queries.list_projects(conn):
@@ -776,6 +807,15 @@ def sync_project_cmd(
     if dry_run:
         console.print("\n[dim]--dry-run: no changes made, manifest not updated.[/dim]")
         return
+
+    # Folder writes come first in the apply step, so a database ocsm may not
+    # write to has to stop the sync before anything moves. (The drift warning
+    # was already printed when the state was gathered.)
+    conn = open_db(ctx, check_schema=False)
+    try:
+        require_writable_schema(conn)
+    finally:
+        conn.close()
 
     # --- Apply ---
     try:

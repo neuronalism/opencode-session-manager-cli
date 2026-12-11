@@ -131,6 +131,43 @@ def _render_todos(todos: list[dict]) -> str:
     return out + "\n"
 
 
+def _render_error(error) -> str:
+    """``SessionError.Error`` as one line: ``<type>: <message>``."""
+    if not isinstance(error, dict):
+        return str(error)
+    kind, message = error.get("type"), error.get("message")
+    if isinstance(message, str) and message.strip():
+        return f"{kind}: {message}" if kind else message
+    return json.dumps(error, indent=2, ensure_ascii=False)
+
+
+def _model_ref(model) -> str:
+    """``formatRef``: ``providerID/id[/variant]``."""
+    if not isinstance(model, dict):
+        return str(model)
+    return "/".join(str(part) for part in (model.get("providerID"), model.get("id"), model.get("variant")) if part)
+
+
+def _agent_switch_label(data: dict) -> str:
+    """``SessionSwitchMessageV2`` wording (tui ``routes/session/index.tsx``)."""
+    agent = str(data.get("agent") or "")
+    previous = data.get("previous")
+    if previous and previous != agent:
+        return f"Switched agent from {previous} to {agent}"
+    return f"Switched agent to {agent}"
+
+
+def _model_switch_label(data: dict) -> str:
+    """``switchLabel`` (tui ``util/model.ts``), minus the display-name lookup —
+    ocsm has no model catalog, so the ref stands in."""
+    model, previous = data.get("model") or {}, data.get("previous") or {}
+    if isinstance(previous, dict) and (previous.get("providerID"), previous.get("id")) == (
+        model.get("providerID"), model.get("id"),
+    ):
+        return f"Switched variant to {model.get('variant') or 'default'}"
+    return f"Switched model to {_model_ref(model)}"
+
+
 def session_to_markdown(
     session: dict,
     messages: list,
@@ -141,7 +178,14 @@ def session_to_markdown(
 ) -> str:
     """Render a v2 session (``session_v2`` row + ``session_messages`` with
     parsed ``data``) as markdown. ``todos`` is the derived snapshot from
-    :func:`ocsm.queries.latest_todos`."""
+    :func:`ocsm.queries.latest_todos`.
+
+    Marker and context messages follow the TUI's ``SessionMessageView``:
+    switches and interruptions are one status line, an ``idle`` marker shows
+    only what went wrong (a settled turn prints nothing), and model-facing
+    context keeps its text. A type ocsm does not know still dumps its data,
+    so nothing a newer OpenCode records disappears from the transcript.
+    """
     out = f"# {session.get('title') or session['id']}\n\n"
     out += f"**Session ID:** {session['id']}\n"
     out += f"**Directory:** {session.get('directory', '')}\n"
@@ -183,6 +227,41 @@ def session_to_markdown(
             summary = data.get("summary")
             if summary:
                 out += f"{summary}\n\n" if isinstance(summary, str) else f"```json\n{json.dumps(summary, indent=2, ensure_ascii=False)}\n```\n\n"
+            error = data.get("error")
+            # CompactionMessage: a cancelled request shows nothing, any other failure its error.
+            if isinstance(error, dict) and error.get("type") != "aborted":
+                out += f"{_render_error(error)}\n\n"
+        elif mtype == "idle":
+            error = data.get("error")
+            if error:
+                out += f"## Error\n\n```\n{_render_error(error)}\n```\n\n"
+            elif data.get("outcome") and data["outcome"] != "succeeded":
+                out += f"> {str(data['outcome']).capitalize()}\n\n"
+            else:
+                continue  # a settled turn: no content, no separator
+        elif mtype == "agent-switched":
+            out += f"> {_agent_switch_label(data)}\n\n"
+        elif mtype == "model-switched":
+            out += f"> {_model_switch_label(data)}\n\n"
+        elif mtype == "location-switched":
+            location = data.get("location") if isinstance(data.get("location"), dict) else {}
+            out += f"> Moved to {location.get('directory', '')}\n\n"
+        elif mtype == "synthetic":
+            description = str(data.get("description") or "").strip()
+            out += "## Synthetic" + (f" — {description}" if description else "") + "\n\n"
+            text = str(data.get("text") or "").strip()
+            if text and text != description:
+                out += f"{text}\n\n"
+        elif mtype == "skill":
+            out += f"## Skill: {data.get('name') or data.get('skill') or ''}\n\n{data.get('text') or ''}\n\n"
+        elif mtype == "shell":
+            status = data.get("status")
+            exit_code = data.get("exit")
+            out += "## Shell" + (f" — {status}" if status else "") + (f" (exit {exit_code})" if exit_code is not None else "") + "\n\n"
+            out += f"```\n$ {data.get('command') or ''}\n```\n\n"
+            output = data.get("output") if isinstance(data.get("output"), dict) else {}
+            if isinstance(output.get("output"), str) and output["output"].strip():
+                out += f"```\n{output['output'].rstrip(chr(10))}\n```\n\n"
         else:
             out += f"## {mtype or 'message'}\n\n"
             out += f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```\n\n"

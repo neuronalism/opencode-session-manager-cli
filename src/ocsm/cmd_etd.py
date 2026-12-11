@@ -16,9 +16,11 @@ Flow shared by both commands:
    then remove each top-level tree with
    :func:`ocsm.queries.delete_session_tree_full` — ``recursive=True`` on the
    rows whose parent is outside the set covers the whole expanded set exactly
-   once — and run :func:`ocsm.queries.verify_database`;
-5. report exported files, per-table delete counts, the backup path and the
-   verification result.
+   once — and run :func:`ocsm.queries.verify_database`. Nothing of this
+   starts on a database carrying columns ocsm does not know: the schema gate
+   refuses before the first export, so no re-typed confirmation is wasted;
+5. report exported files, per-table delete counts, the backup path, the
+   verification result and the ``ocsm import`` command that restores it all.
 
 The ``project``/``worktree`` registry rows are never deleted: OpenCode keeps
 the project registration when its sessions go away, so ocsm does too.
@@ -32,7 +34,16 @@ from pathlib import Path
 import typer
 
 from ocsm import queries
-from ocsm.common import confirm_delete_by_retype, console, export_sessions, is_interactive, open_db
+from ocsm.common import (
+    confirm_delete_by_retype,
+    console,
+    export_sessions,
+    is_interactive,
+    open_db,
+    quote_path,
+    refuse_subdirectory,
+    require_writable_schema,
+)
 from ocsm.db import get_connection
 from ocsm.projectid import resolve_project
 
@@ -113,11 +124,22 @@ def _top_level_rows(rows: list[dict]) -> list[dict]:
 
 def _locate_project(conn: sqlite3.Connection, value: str) -> str:
     """``--from`` as a project id (exact ``project`` table match) or as a
-    directory, resolved with OpenCode's identity algorithm (pure resolution —
-    nothing is registered in the DB)."""
-    if value in {row["id"] for row in queries.list_projects(conn)}:
-        return value
-    return resolve_project(Path(value).expanduser()).id
+    directory: one that still exists is resolved with OpenCode's identity
+    algorithm, one that is gone through the registered ``project``/``worktree``
+    rows (pure resolution — nothing is registered in the DB). A subdirectory of
+    a git/hg checkout is refused: deleting "the project" of one folder would
+    delete every session of the project."""
+    known = queries.project_id_for_reference(conn, value)
+    if known is not None:
+        return known
+    path = Path(value).expanduser()
+    resolved = resolve_project(path)
+    refuse_subdirectory("--from", path, resolved, [
+        f"For the whole project:  ocsm export-then-delete project --from {quote_path(resolved.directory)}",
+        "For single sessions:    ocsm export-then-delete session --from <session id>"
+        f" (list them with: ocsm list session --directory {quote_path(path)})",
+    ])
+    return resolved.id
 
 
 def _etd_export(
@@ -224,6 +246,45 @@ def _etd_delete(ctx: typer.Context, rows: list[dict]) -> tuple[Path, dict, list[
     return backup_path, totals, problems
 
 
+def _quote(value) -> str:
+    """Quote a path for a copy-paste command line — double quotes work in cmd,
+    PowerShell and POSIX shells alike."""
+    text = str(value)
+    return f'"{text}"' if any(ch.isspace() for ch in text) else text
+
+
+def _restore_command(raw_paths: list[Path], to_project: Path | None, original_directory: Path) -> str:
+    """The ``ocsm import`` command that puts the deleted sessions back.
+
+    One file is restored by ``import session``; a tree (or a whole project)
+    needs the batch importer, which covers both the flat and the ``--tree``
+    layout under ``raw_paths[0].parent``. Without ``--to-project`` the target
+    is where the sessions were recorded, not the backup directory.
+    """
+    target = _quote(to_project if to_project is not None else original_directory)
+    if len(raw_paths) == 1:
+        return f"ocsm import session --file {_quote(raw_paths[0])} --directory {target}"
+    return f"ocsm import project --from-dir {_quote(raw_paths[0].parent)} --directory {target}"
+
+
+def _project_directory(conn: sqlite3.Connection, project_id: str, rows: list[dict]) -> Path:
+    """A project's restore target.
+
+    The registered canonical checkout (``project.worktree``) while that folder
+    exists; otherwise the directory of the project's newest root-level session
+    — the sessions themselves say where the project lives when the registry
+    still names a folder that was moved away, and a root session names the
+    project root rather than one of its subdirectories.
+    """
+    for project in queries.list_projects(conn):
+        if project["id"] == project_id and project["worktree"] and Path(project["worktree"]).is_dir():
+            return Path(project["worktree"])
+    for row in rows:  # list order: newest first
+        if not row["path"]:
+            return Path(row["directory"])
+    return Path(rows[0]["directory"])
+
+
 def _etd_report(
     *,
     raw_paths: list[Path],
@@ -232,10 +293,14 @@ def _etd_report(
     counts: dict,
     backup_path: Path,
     problems: list[str],
-    raw_hint: Path,
     to_project: Path | None,
+    restore_directory: Path,
 ) -> None:
-    """Print the export-then-delete result block."""
+    """Print the export-then-delete result block.
+
+    ``restore_directory`` is where the deleted sessions were recorded; it is
+    the restore target unless the export went to a ``--to-project`` directory.
+    """
     for path in raw_paths:
         console.print(f"Exported to {path}")
     for path in md_paths:
@@ -247,8 +312,7 @@ def _etd_report(
     console.print(f"[dim]Deleted rows: {detail}[/dim]")
     console.print(f"\n[dim]Backup: {backup_path}[/dim]")
     console.print("[dim]Delete the backup manually once you confirm everything works.[/dim]")
-    target = to_project if to_project else raw_paths[0].parent
-    console.print(f"[dim]Restore with: ocsm import session --from {raw_hint} --to-project {target}[/dim]")
+    console.print(f"[dim]Restore with: {_restore_command(raw_paths, to_project, restore_directory)}[/dim]")
     if problems:
         for problem in problems:
             console.print(f"[red]verify_database: {problem}[/red]")
@@ -333,6 +397,10 @@ def export_then_delete_session_cmd(
         if not rows:
             console.print(f"[red]Error:[/red] Session '{session_id}' not found.")
             raise typer.Exit(1)
+        if not dry_run:
+            # Refuse before exporting and asking for the re-type: a delete on a
+            # schema ocsm does not know cannot follow through.
+            require_writable_schema(conn)
         # Export phase (raw JSON, plus markdown if requested). DB is untouched here.
         try:
             raw_paths, md_paths = _etd_export(
@@ -363,7 +431,7 @@ def export_then_delete_session_cmd(
     _etd_report(
         raw_paths=raw_paths, md_paths=md_paths, deleted_ids=full_id_set,
         counts=counts, backup_path=backup_path, problems=problems,
-        raw_hint=raw_paths[0], to_project=to_project,
+        to_project=to_project, restore_directory=Path(rows[0]["directory"]),
     )
     if problems:
         raise typer.Exit(1)
@@ -404,6 +472,11 @@ def export_then_delete_project_cmd(
             raise typer.Exit(1)
         # Expand to whole trees so every subagent is exported AND deleted (no orphans).
         rows = _rows_for_ids(conn, _expand_trees(conn, [row["id"] for row in root_rows]))
+        restore_directory = _project_directory(conn, project_id, rows)
+        if not dry_run:
+            # Refuse before exporting and asking for the re-type: a delete on a
+            # schema ocsm does not know cannot follow through.
+            require_writable_schema(conn)
         # Export phase (raw JSON, plus markdown if requested). DB is untouched here.
         try:
             raw_paths, md_paths = _etd_export(
@@ -436,7 +509,7 @@ def export_then_delete_project_cmd(
     _etd_report(
         raw_paths=raw_paths, md_paths=md_paths, deleted_ids=full_id_set,
         counts=counts, backup_path=backup_path, problems=problems,
-        raw_hint=raw_paths[0], to_project=to_project,
+        to_project=to_project, restore_directory=restore_directory,
     )
     if problems:
         raise typer.Exit(1)

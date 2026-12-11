@@ -18,6 +18,7 @@ from rich.console import Console
 
 from ocsm import queries
 from ocsm.format import session_to_json, session_to_markdown, session_to_raw_json
+from ocsm.projectid import ResolvedProject, subdirectory_of_checkout
 
 
 def _make_console() -> Console:
@@ -36,18 +37,68 @@ _console_reference = console
 
 def open_db(ctx: typer.Context, *, check_schema: bool = True) -> sqlite3.Connection:
     """Open the database selected by the global ``--db`` option and verify it
-    carries the v2 tables."""
+    carries the v2 tables.
+
+    A column a newer OpenCode added is announced, not fatal: reading and
+    ``--dry-run`` are the rescue channel. Commands that write refuse such a
+    database first thing (:func:`require_writable_schema`).
+    """
     from ocsm.db import get_connection
 
     conn = get_connection(ctx.obj["db_path"])
     if check_schema:
         try:
-            queries.check_v2_schema(conn)
+            drift = queries.check_v2_schema(conn)
         except queries.OcsmError as e:
             conn.close()
             console.print(f"[red]Error:[/red] {e}")
             raise typer.Exit(1)
+        for note in drift:
+            console.print(
+                f"[yellow]Warning:[/yellow] {note}. Reading and --dry-run work;"
+                " import / move / sync / export-then-delete are refused until ocsm is updated."
+            )
     return conn
+
+
+def require_writable_schema(conn: sqlite3.Connection) -> None:
+    """Refuse a command that writes to a database whose schema is newer than
+    the one ocsm was built against — before it backs up, exports or asks for
+    anything. The storage-layer write primitives check the same thing again.
+    """
+    try:
+        queries.check_v2_schema(conn, strict=True)
+    except queries.OcsmError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+
+def quote_path(value) -> str:
+    """A path for a copy-paste command line. Always quoted: double quotes work
+    in cmd, PowerShell and POSIX shells alike and survive spaces and ``&``."""
+    return f'"{value}"'
+
+
+def refuse_subdirectory(option: str, directory: Path, resolved: ResolvedProject, hints: list[str]) -> None:
+    """Stop when ``option`` was given a subdirectory of a git/hg checkout.
+
+    ``option`` names a project (``--from``, ``--project``, ``--to``). A
+    subdirectory of the checkout belongs to that project, so accepting it
+    would silently act on the whole project — a different thing than the one
+    folder the user named. ``hints`` are the commands that do what was meant.
+    A checkout root (the main one or a linked worktree's) is the project
+    folder and a plain directory is a project of its own: neither is refused.
+    """
+    subpath = subdirectory_of_checkout(resolved, directory)
+    if subpath is None:
+        return
+    console.print(
+        f"[red]Error:[/red] {option} must be a project folder, but '{directory}' is the '{subpath}'"
+        f" subdirectory of the {resolved.vcs_type} project whose folder is '{resolved.directory}'."
+    )
+    for hint in hints:
+        console.print(f"[dim]{hint}[/dim]")
+    raise typer.Exit(1)
 
 
 def is_interactive() -> bool:

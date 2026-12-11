@@ -15,6 +15,14 @@ verified end-to-end against OpenCode 2.2.5/2.2.6 on Windows: exported →
 deleted → re-imported sessions reappear in `opencode session list` under the
 correct project, including sessions moved to brand-new directories.
 
+Version 0.6.1 brings that in line with OpenCode **2.4.5**, checked against the
+real binary: sessions stay in the folder they were recorded in (a move or a
+project restore keeps subdirectories and linked worktrees in place), a project
+can be addressed by a folder that no longer exists, `export directory` /
+`list session --directory` scope to one folder, markdown exports render every
+message type OpenCode records, and a database with columns ocsm does not know
+is refused before any write.
+
 > [!NOTE]
 >
 > This version works with OpenCode **2.x (v2 storage)** databases only.
@@ -74,7 +82,8 @@ ocsm --db <path> verify           # any database file
 ```bash
 ocsm list project                        # list all projects
 ocsm list session                        # list root sessions
-ocsm list session --project <path-or-id> # filter by project directory or project id
+ocsm list session --project <path-or-id> # filter by project folder or project id
+ocsm list session --directory <path>     # filter by the folder the sessions were recorded in
 ocsm list session --flat                 # include subagent sessions (flat)
 ocsm list session --tree                 # include subagent sessions (tree)
 ```
@@ -102,6 +111,15 @@ ocsm export project --from /path/to/proj --format raw --flat
 ocsm export project --from /path/to/proj --dry-run
 ```
 
+**Export** the sessions recorded in one folder — what OpenCode lists when it is opened there:
+
+```bash
+ocsm export directory --from /path/to/proj/sub           # this folder only, not the folders below it
+ocsm export directory --from /path/to/proj/sub --flat    # with the subagents recorded there
+```
+
+OpenCode shows a session only in the folder it was recorded in, so a project is split by folder. `export project --from` therefore expects the project folder itself: given a subdirectory of a git/hg checkout it stops and prints the two commands that do what you meant (the whole project, or `export directory` for that folder). The same holds for `list session --project`, `export-then-delete project`, `sync project` and `move project`. A linked worktree's root counts as a project folder, and a plain (non-git) folder is always a project of its own.
+
 Options: `--format markdown|json|raw`, `--thinking/--no-thinking` (markdown), `--tool-call none|info|details` (markdown), `--tree`/`--flat`, `--dry-run`.
 
 Default export path: `<project>/.opencode/conversations/` for markdown, `<project>/.opencode/raw_conversations/` for raw JSON; falls back to `cwd` if the project directory is gone.
@@ -114,7 +132,8 @@ ocsm import project --from-dir /path/to/raw_conversations --directory /path/to/p
 ocsm import session --file ... --directory ... --dry-run                     # preview only
 ```
 
-- `--directory` (default: current directory) selects the destination project; `project_id`, `directory` and `path` are recomputed for it, message ids/seqs are preserved.
+- `import session` places the session exactly in `--directory` (default: current directory), like OpenCode's own `session import`; `project_id`, `directory` and `path` are recomputed for it, message ids/seqs are preserved.
+- `import project` brings a project's sessions back: a session whose recorded folder still exists and still belongs to that project returns to it, subdirectories and linked worktrees included (OpenCode's session list only shows a session in the folder it was recorded in). Sessions of another project, or whose folder is gone, land in `--directory`.
 - Parent→child chains inside a batch are handled automatically (children deferred until their parent lands).
 - Conflicting session ids are rejected (single) / skipped with a report (batch).
 
@@ -123,11 +142,12 @@ ocsm import session --file ... --directory ... --dry-run                     # p
 > Import uses a safe pipeline which creates a backup **every time**:
 >
 > 1. conflict/parent checks
-> 2. SQLite WAL checkpoint
-> 3. timestamped full-database backup (`opencode.db.bak.<ts>`)
-> 4. insert (session_v2 + session_message + event_sequence watermark + optional blobs)
-> 5. integrity/foreign-key/orphan verification
-> 6. report + backup path
+> 2. schema check (a database with columns this ocsm does not know is refused before anything is written; reading and `--dry-run` still work)
+> 3. SQLite WAL checkpoint
+> 4. timestamped full-database backup (`opencode.db.bak.<ts>`)
+> 5. insert (session_v2 + session_message + event_sequence watermark + optional blobs)
+> 6. integrity/foreign-key/orphan verification
+> 7. report + backup path
 >
 > The user must manually delete backups after checking the results.
 > Pre-0.6.0 (v1-format) export files are rejected — restore them with the `v1` branch instead.
@@ -168,8 +188,12 @@ ocsm move project --from /old/path --to /new/path    # --from also accepts a pro
 ocsm move project --from /old/path --to /new/path --dry-run
 ```
 
-- `--to` must exist on disk; the project is registered there exactly like OpenCode would (project row + worktree rows).
+- `--to` must exist on disk; the project is registered there exactly like OpenCode would (project row, plus worktree rows for git/hg projects — plain folders get none, matching OpenCode).
+- `--from` may name a folder that no longer exists: a plain folder keeps its id, and for a git/hg project ocsm looks the old path up in the database's own project registry. Both `--from` and `--to` must be the project folder itself — a subdirectory of the checkout is refused.
+- Each session keeps the relative subdirectory it was recorded in (`<new>/<subdir>`); if the target has no such directory, the session moves to the project root instead so it stays visible. Moving a folder onto itself changes nothing.
+- Sessions in a linked git worktree that still belongs to the project stay in that worktree (the plan says so); only sessions of a worktree that is gone fall back to the target.
 - Only the session placement columns change — message history keeps its recorded paths, matching OpenCode's own move semantics.
+- OpenCode identifies a plain folder (or a repository without a remote, commit or cached id) by its path, so the moved folder is a new project there; the sessions are re-filed under the new id and the plan prints the change.
 
 #### Deleting sessions/projects from the database
 
@@ -182,7 +206,7 @@ ocsm export-then-delete project --from /path/to/proj --to /backup --vacuum # als
 ocsm export-then-delete session --from <ses_id> --to /backup --format markdown  # raw JSON *and* markdown
 ```
 
-Deletion requires re-typing the exact `--from` value in an interactive prompt (no `-y` bypass). Deletions remove the full dependency closure — messages, parts, inbox rows, blob refs, events, jobs, `event_sequence` watermarks — leaving no orphaned rows, while project/worktree registrations stay (other sessions may still use them).
+Deletion requires re-typing the exact `--from` value in an interactive prompt (no `-y` bypass). Deletions remove the full dependency closure — messages, parts, inbox rows, blob refs, events, jobs, `event_sequence` watermarks — leaving no orphaned rows, while project/worktree registrations stay (other sessions may still use them). The report ends with a ready-to-paste `ocsm import …` command that restores what was deleted. A project restore puts every session back in the folder it was recorded in, subdirectories and linked worktrees included.
 
 ### Use custom database path
 

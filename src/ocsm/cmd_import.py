@@ -9,13 +9,24 @@ ids are preserved (an existing id is a hard conflict), ``project_id`` /
 seqs survive verbatim, and an ``event_sequence`` watermark row is created so
 the next OpenCode append cannot collide with the imported messages.
 
+Where a session lands. ``import session`` means "exactly ``--directory``",
+like OpenCode's own ``session import``. ``import project`` brings a project's
+sessions back, so a session whose recorded folder still exists and still
+belongs to that project returns to it (:func:`ocsm.queries.recorded_home`) —
+OpenCode's session list shows a session only in the directory it was recorded
+in, so a subdirectory session placed at the project root would move in the
+UI. Sessions of another project, and those whose folder is gone, land in
+``--directory``.
+
 v1 exports (``{"session", "messages", "parts"[, "todos"]}`` around the legacy
 29-column session row) are rejected up front: they target the v1 tables ocsm
 no longer writes; restore them with ocsm from the v1 branch.
 
-Safety pipeline per v1 habits: WAL checkpoint + timestamped backup before the
-first write, single-transaction inserts (rolled back on failure), then
-:func:`ocsm.queries.verify_database` and a report with the backup path.
+Safety pipeline per v1 habits: schema gate (a database carrying columns this
+ocsm does not know is refused before anything happens), WAL checkpoint +
+timestamped backup before the first write, single-transaction inserts (rolled
+back on failure), then :func:`ocsm.queries.verify_database` and a report with
+the backup path.
 """
 
 from __future__ import annotations
@@ -27,7 +38,7 @@ from pathlib import Path
 import typer
 
 from ocsm import queries
-from ocsm.common import console, open_db
+from ocsm.common import console, open_db, require_writable_schema
 from ocsm.projectid import ResolvedProject, resolve_project
 
 app = typer.Typer(name="import", help="Import sessions from raw JSON into the database", no_args_is_help=True)
@@ -133,6 +144,12 @@ def _print_plan(entries: list[dict], target_directory: Path, *, dry: bool) -> No
         console.print(
             f"[dim]project_id {hint} the id resolved from the target directory[/dim]"
         )
+    returned = sum(1 for entry in entries if entry.get("returned"))
+    if returned:
+        console.print(
+            f"[dim]{returned} of {len(entries)} session(s) return to the folder they were recorded in"
+            " (it still belongs to this project); the rest land in the target directory.[/dim]"
+        )
     console.print(f"[dim]Target directory: {target_directory}[/dim]")
 
 
@@ -171,11 +188,14 @@ def import_session_cmd(
         None,
         "--directory",
         "-d",
-        help="Target project directory; the session is re-placed under the project resolved from it (default: current directory)",
+        help="Exactly where the session lands (default: current directory); the project is the one resolved from it",
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the import plan without writing or backing up"),
 ):
-    """Import one session (its messages and blobs) from a raw JSON export."""
+    """Import one session (its messages and blobs) from a raw JSON export.
+
+    The session is placed in ``--directory`` as named. To bring a whole
+    project back the way it was, use ``import project``."""
     db_path = ctx.obj["db_path"]
     target = (directory or Path.cwd()).expanduser().resolve()
     try:
@@ -206,6 +226,7 @@ def import_session_cmd(
             )
             raise typer.Exit(1)
 
+        require_writable_schema(conn)
         backup = queries.checkpoint_and_backup(db_path)
         _print_plan([entry], target, dry=False)
         try:
@@ -248,11 +269,16 @@ def import_project_cmd(
         None,
         "--directory",
         "-d",
-        help="Target project directory for every imported session (default: current directory)",
+        help="Project directory to bring the sessions back to (default: current directory): a session whose recorded folder still belongs to this project returns to it, the rest land here",
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the import plan without writing or backing up"),
 ):
-    """Import every raw JSON session in a directory, skipping conflicts."""
+    """Import every raw JSON session in a directory, skipping conflicts.
+
+    A restore puts sessions back where they were recorded: while the recorded
+    folder still exists and still belongs to the project ``--directory``
+    resolves to, the session returns to it — subdirectories and linked
+    worktrees included. Everything else lands in ``--directory``."""
     db_path = ctx.obj["db_path"]
     target = (directory or Path.cwd()).expanduser().resolve()
     if not from_dir.is_dir():
@@ -297,12 +323,19 @@ def import_project_cmd(
         batch_ids = frozenset(p["session"]["id"] for _, p in payloads)
         payloads.sort(key=lambda item: item[1]["session"].get("parent_id") in batch_ids)
 
+        resolve = queries.Resolver(queries.resolve_project)
         resolved = resolve_project(target)
         entries: dict[str, dict] = {}
+        destinations: dict[str, tuple[ResolvedProject, Path]] = {}
         for path, payload in payloads:
-            entries[payload["session"]["id"]] = _plan_entry(
-                conn, payload, resolved, target, batch_ids=batch_ids
+            session_id = payload["session"]["id"]
+            destinations[session_id] = queries.import_destination(
+                resolved, target, payload["session"].get("directory"), resolve
             )
+            entries[session_id] = _plan_entry(
+                conn, payload, *destinations[session_id], batch_ids=batch_ids
+            )
+            entries[session_id]["returned"] = destinations[session_id][1] != Path(target)
         plan = [entries[p["session"]["id"]] for _, p in payloads]
         console.print(f"Found {len(plan)} session(s) to import from '{from_dir}'")
 
@@ -318,8 +351,17 @@ def import_project_cmd(
             console.print("\n[dim]--dry-run: no changes made, no backup created.[/dim]")
             return
 
+        require_writable_schema(conn)
         backup = queries.checkpoint_and_backup(db_path)
-        resolved = queries.resolve_and_register(conn, target)
+        queries.resolve_and_register(conn, target)
+        # A session that returns to a folder outside the target's tree needs that
+        # worktree registered, exactly as when OpenCode created the session there.
+        homes: dict[str, Path] = {}
+        for _place, directory in destinations.values():
+            if queries.comparable_path(directory) != queries.comparable_path(target):
+                homes[queries.comparable_path(directory)] = directory
+        for directory in homes.values():
+            queries.resolve_and_register(conn, directory)
 
         imported: list[dict] = []
         deferred: list[tuple[Path, dict]] = []
@@ -328,7 +370,8 @@ def import_project_cmd(
             """One insert attempt. Returns True only when the session landed;
             ``ParentNotFoundError`` defers, everything else is classified."""
             try:
-                queries.insert_session_tree(conn, payload, resolved=resolved, target_directory=target)
+                place_resolved, directory = destinations[payload["session"]["id"]]
+                queries.insert_session_tree(conn, payload, resolved=place_resolved, target_directory=directory)
             except queries.SessionExistsError as e:
                 skipped.append((path.name, f"session {e.session_id} already exists in the database"))
             except queries.ParentNotFoundError as e:

@@ -1,24 +1,27 @@
 """OpenCode v2 storage layer.
 
 Reads and writes ONLY the v2 tables introduced by the OpenCode 2.x storage
-rewrite (source of truth: ``opencode-2.2.5/packages/core/src`` —
-``session/sql.ts``, ``database/schema.gen.ts``, ``session/projector.ts``,
-``session/transfer.ts``, ``bus.ts``). The legacy ``session``/``message``/
-``part``/``todo`` tables and the deprecated ``project_directory`` table are
-never touched: OpenCode's own runtime ignores them after the one-shot
-``v1-migration`` completes, and ocsm does not perform migrations.
+rewrite (source of truth: the OpenCode 2.4.5 sources at
+``D:\\Code\\opencode-src\\latest``, ``packages/core/src`` — ``session/sql.ts``,
+``database/schema.gen.ts``, ``session/projector.ts``, ``session/transfer.ts``,
+``session/blob.ts``, ``bus.ts``; ``file:line`` references below are 2.4.5 line
+numbers). The legacy ``session``/``message``/``part``/``todo`` tables and the
+deprecated ``project_directory`` table are never touched: OpenCode's own
+runtime ignores them after the one-shot ``v1-migration`` completes, and ocsm
+does not perform migrations.
 
 Table map used here:
 
 - ``session_v2``       — one row per session (37 columns, v2-only columns
                          ``fork_session_id``/``time_suspended``/``idle_outcome``/...).
 - ``session_message``  — messages; ``data`` is the full message object minus
-                         ``id``/``type`` (``SessionMessageData``), assistant
-                         parts inline in ``data.content``.
-- ``session_part``     — forward-compatibility part rows; populated only by
-                         newer OpenCode releases. Reads prefer them over the
-                         inline content (``session/history.ts`` ``withParts``),
-                         so exports merge them back into ``data.content``.
+                         ``id``/``type`` (``SessionMessageData``).
+- ``session_part``     — assistant part rows. OpenCode 2.4.4+ writes them by
+                         default (``experimental.part_rows``, on unless a config
+                         sets it to false) instead of inlining parts in
+                         ``data.content``. Reads prefer them over the inline
+                         content (``session/history.ts`` ``withParts``), so
+                         exports merge them back into ``data.content``.
 - ``event_sequence``   — per-aggregate durable-event watermark. A session row
                          without its ``event_sequence`` row breaks the next
                          message append (seq collision), so every insert
@@ -27,7 +30,9 @@ Table map used here:
                          ``Project.resolve`` exactly (see :mod:`ocsm.projectid`).
 - ``blob``/``blob_ref`` — deduplicated media store (``experimental.media_blob``,
                          off by default). Exported when messages carry
-                         ``media:<sha256>`` references.
+                         ``media:<sha256>`` references — a user ``files[]``
+                         attachment's ``uri``, or a settled tool part's file
+                         item; never a ``media:`` string quoted in text.
 """
 
 from __future__ import annotations
@@ -55,14 +60,10 @@ SESSION_V2_COLUMNS = [
 SESSION_MESSAGE_COLUMNS = ["id", "session_id", "type", "seq", "time_created", "time_updated", "data"]
 SESSION_PART_COLUMNS = ["message_id", "session_id", "ordinal", "type", "call_id", "time_created", "time_updated", "data"]
 
-#: Tables whose rows are removed by the ``session_v2`` ON DELETE CASCADE
-#: (schema.gen.ts FK edges). Used for verification and post-delete checks.
-CASCADE_TABLES = [
-    "session_message", "session_part", "session_inbox", "blob_ref",
-    "instruction_entry", "instruction_state", "schedule", "instruction_blob",
-]
-
-_MEDIA_REF = re.compile(r"media:([0-9a-f]{64})")
+#: ``Prompt.MediaRef``: ``media:`` plus the lowercase hex SHA-256 of a stored
+#: blob's bytes. Matched against a ``uri`` field value only — a ``media:``
+#: string quoted in message text is text, not a reference.
+_MEDIA_URI = re.compile(r"^media:([0-9a-f]{64})$")
 
 
 class OcsmError(Exception):
@@ -96,19 +97,40 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
-def _columns_equal(conn: sqlite3.Connection, table: str, expected: list[str]) -> None:
-    """Refuse to operate on a database whose v2 schema is not what we expect."""
-    actual = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
-    if not actual:
-        raise OcsmError(f"table is missing: {table} (database not migrated to the OpenCode v2 schema?)")
-    missing = set(expected) - set(actual)
-    if missing:
-        raise OcsmError(f"table {table} is missing columns: {sorted(missing)}")
+#: The OpenCode release whose v2 layout the column lists above were taken from.
+SCHEMA_BASELINE = "OpenCode 2.4.5"
 
 
-def check_v2_schema(conn: sqlite3.Connection) -> None:
-    _columns_equal(conn, "session_v2", SESSION_V2_COLUMNS)
-    _columns_equal(conn, "session_message", SESSION_MESSAGE_COLUMNS)
+def check_v2_schema(conn: sqlite3.Connection, *, strict: bool = False) -> list[str]:
+    """Refuse to operate on a database whose v2 schema is not what we expect.
+
+    A *missing* column is fatal either way. A column ocsm does not know — a
+    newer OpenCode added it — is only reported for readers (``strict=False``):
+    ``list`` / ``export`` / ``verify`` are the rescue channel and must keep
+    working, and ocsm's SQL names its columns so they run fine. Writers pass
+    ``strict=True``: a raw export → delete → import round trip would silently
+    reset the unknown columns to their defaults.
+
+    Returns the notes to show the user (empty when the schema matches).
+    """
+    notes: list[str] = []
+    for table, expected in (("session_v2", SESSION_V2_COLUMNS), ("session_message", SESSION_MESSAGE_COLUMNS)):
+        actual = [row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+        if not actual:
+            raise OcsmError(f"table is missing: {table} (database not migrated to the OpenCode v2 schema?)")
+        missing = set(expected) - set(actual)
+        if missing:
+            raise OcsmError(f"table {table} is missing columns: {sorted(missing)}")
+        unknown = set(actual) - set(expected)
+        if unknown:
+            note = f"table {table} has columns ocsm does not know ({SCHEMA_BASELINE} layout): {sorted(unknown)}"
+            if strict:
+                raise OcsmError(
+                    f"database schema is newer than the {SCHEMA_BASELINE} layout ocsm was built against"
+                    f" — {note}; refusing to write, update ocsm"
+                )
+            notes.append(note)
+    return notes
 
 
 # ---------------------------------------------------------------------------
@@ -137,14 +159,20 @@ def list_sessions(
     limit: int | None = None,
 ) -> list[dict]:
     """Session rows in OpenCode's list order: ``time_updated DESC, id DESC``
-    (``session/store.ts`` list ordering)."""
+    (``session/store.ts`` list ordering).
+
+    ``directory`` is the exact folder sessions were recorded in — what
+    OpenCode's session list shows when opened there — not the folders below
+    it; it is :func:`storage_directory` form, compared without regard to case
+    because a typed path may spell a folder differently than it is stored.
+    """
     cols = ", ".join(SESSION_V2_COLUMNS)
     conditions, params = [], []
     if project_id is not None:
         conditions.append("project_id = ?")
         params.append(project_id)
     if directory is not None:
-        conditions.append("directory = ?")
+        conditions.append("directory = ? COLLATE NOCASE")
         params.append(directory)
     if not include_archived:
         conditions.append("time_archived IS NULL")
@@ -227,11 +255,43 @@ def latest_todos(messages: list[dict]) -> list[dict]:
     return []
 
 
+def _ref_hash(item) -> str | None:
+    """Blob hash of a file attachment or tool file item whose ``uri`` is a
+    ``media:`` ref (``SessionStored.FileRef`` / ``ToolFileRef``)."""
+    uri = item.get("uri") if isinstance(item, dict) else None
+    match = _MEDIA_URI.match(uri) if isinstance(uri, str) else None
+    return match.group(1) if match else None
+
+
+def _collect_media_refs(data: dict, refs: set[str]) -> None:
+    """``SessionBlob.collect`` (session/blob.ts:36-45): refs live in a user
+    message's ``files``, or in the ``state.content`` of a settled tool part
+    (``completed`` / ``error``) — the two shapes OpenCode itself hydrates."""
+    files = data.get("files")
+    if isinstance(files, list):
+        for file in files:
+            found = _ref_hash(file)
+            if found:
+                refs.add(found)
+    parts = data.get("content")
+    if isinstance(parts, list):
+        for part in parts:
+            state = part.get("state") if isinstance(part, dict) and part.get("type") == "tool" else None
+            if not isinstance(state, dict) or state.get("status") not in ("completed", "error"):
+                continue
+            for item in state.get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "file":
+                    found = _ref_hash(item)
+                    if found:
+                        refs.add(found)
+
+
 def message_media_refs(messages: list[dict]) -> set[str]:
-    """Blob hashes referenced by the serialized message payloads."""
+    """Blob hashes referenced by the message payloads (structural refs only —
+    the same rows OpenCode records in ``blob_ref``, never free-text matches)."""
     refs: set[str] = set()
     for message in messages:
-        refs.update(_MEDIA_REF.findall(json.dumps(message["data"], ensure_ascii=False)))
+        _collect_media_refs(message["data"], refs)
     return refs
 
 
@@ -260,7 +320,7 @@ def export_blobs(conn: sqlite3.Connection, hashes: list[str]) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# project registry writes (Project.persist, project.ts:129-236)
+# project registry writes (Project.persist, project.ts:148-261)
 
 
 def upsert_project(conn: sqlite3.Connection, resolved: ResolvedProject, *, now: int | None = None) -> None:
@@ -280,9 +340,13 @@ def upsert_project(conn: sqlite3.Connection, resolved: ResolvedProject, *, now: 
 
 
 def register_worktree_rows(conn: sqlite3.Connection, resolved: ResolvedProject, *, now: int | None = None) -> None:
-    """``Worktree.Event.Resolved`` commit hook (project.ts:224-230): register
-    the canonical checkout, plus the linked worktree with strategy ``git``
-    when resolving from a non-main checkout."""
+    """``Project.persist`` tail (project.ts:188-260): only VCS projects get
+    ``worktree`` rows — ``if (!project.vcs) return project`` — the canonical
+    checkout, plus the linked worktree with strategy ``git`` when resolving
+    from a non-main checkout. OpenCode never registers a plain directory, and
+    reads the table back through ``worktree.list``."""
+    if resolved.vcs_type is None:
+        return
     now = now if now is not None else now_ms()
     conn.execute(
         "INSERT OR IGNORE INTO worktree (project_id, directory, strategy, time_created) VALUES (?, ?, NULL, ?)",
@@ -290,8 +354,8 @@ def register_worktree_rows(conn: sqlite3.Connection, resolved: ResolvedProject, 
     )
     if not _same_storage(resolved.canonical, resolved.directory):
         conn.execute(
-            "INSERT OR IGNORE INTO worktree (project_id, directory, strategy, time_created) VALUES (?, ?, 'git', ?)",
-            (resolved.id, to_storage_path(resolved.directory), now),
+            "INSERT OR IGNORE INTO worktree (project_id, directory, strategy, time_created) VALUES (?, ?, ?, ?)",
+            (resolved.id, to_storage_path(resolved.directory), "git" if resolved.vcs_type == "git" else None, now),
         )
 
 
@@ -305,6 +369,21 @@ def _ensure_fk_pragma(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _reconcile_project(conn: sqlite3.Connection, resolved: ResolvedProject) -> None:
+    """The rest of ``Project.persist`` after the upsert (project.ts:173-186):
+    a project that is resolved again is active again, and "clones share a
+    project ID; only replace a canonical directory that is gone" — a folder
+    that was really moved hands its canonical entry to the new location."""
+    conn.execute(
+        "UPDATE project SET time_archived = NULL WHERE id = ? AND time_archived IS NOT NULL", (resolved.id,)
+    )
+    previous = conn.execute("SELECT worktree FROM project WHERE id = ?", (resolved.id,)).fetchone()
+    if previous and previous[0] and not _same_storage(previous[0], resolved.canonical) and not os.path.exists(previous[0]):
+        conn.execute(
+            "UPDATE project SET worktree = ? WHERE id = ?", (to_storage_path(resolved.canonical), resolved.id)
+        )
+
+
 def resolve_and_register(conn: sqlite3.Connection, directory: str | Path) -> ResolvedProject:
     """``Project.resolve`` + ``persist``: derive the identity for ``directory``
     and make sure the ``project``/``worktree`` rows exist."""
@@ -312,19 +391,127 @@ def resolve_and_register(conn: sqlite3.Connection, directory: str | Path) -> Res
     _ensure_fk_pragma(conn)
     with conn:
         upsert_project(conn, resolved)
+        _reconcile_project(conn, resolved)
         register_worktree_rows(conn, resolved)
     return resolved
 
 
+def storage_directory(directory: str | Path) -> str:
+    """A folder the way the ``directory`` column stores it: real path with
+    forward slashes. The folder need not exist — ``realpath`` then only
+    normalizes — so the sessions of a deleted folder can still be found."""
+    return to_storage_path(os.path.realpath(os.path.abspath(os.fspath(directory))))
+
+
+def comparable_path(path: str | Path) -> str:
+    """One string per folder: absolute, separators unified and case folded, so
+    ``D:\\x\\y``, ``D:/x/y/`` and ``d:/x/y`` compare equal on Windows."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(path))))
+
+
+def project_id_for_reference(conn: sqlite3.Connection, ref: str) -> str | None:
+    """A project reference — an id, or a directory that no longer exists — to its id.
+
+    An id matches ``project.id``. A directory matches what the ``project`` and
+    ``worktree`` tables registered, compared as text: a plain folder keeps its
+    path-hash id after it disappears, but a VCS project's id comes from its
+    remote or root commit and cannot be recomputed once the folder is gone;
+    the registered rows are the only record then.
+
+    A directory that still exists is deliberately not looked up: the caller
+    resolves it the way OpenCode does right now. ``None`` when the database
+    knows neither.
+    """
+    if not ref:
+        return None
+    if conn.execute("SELECT 1 FROM project WHERE id = ?", (ref,)).fetchone():
+        return ref
+    if os.path.isdir(os.path.expanduser(ref)):
+        return None
+    wanted = comparable_path(os.path.expanduser(ref))
+    rows = conn.execute("SELECT id, worktree FROM project WHERE worktree IS NOT NULL").fetchall()
+    rows += conn.execute("SELECT DISTINCT project_id, directory FROM worktree").fetchall()
+    for project_id, directory in rows:
+        if comparable_path(directory) == wanted:
+            return project_id
+    return None
+
+
+def registered_canonical(conn: sqlite3.Connection, project_id: str) -> str | None:
+    """``project.worktree`` — the canonical checkout as it was registered (it
+    may name a folder that has moved since), or ``None`` without a project row."""
+    row = conn.execute("SELECT worktree FROM project WHERE id = ?", (project_id,)).fetchone()
+    return row[0] if row and row[0] else None
+
+
 def placement(resolved: ResolvedProject, directory: str | Path) -> dict:
     """``directory``/``path``/``project_id`` columns for a session placed at
-    ``directory`` (session.ts:297-317)."""
+    ``directory`` (session.ts:318-329)."""
     real = os.path.realpath(os.path.abspath(str(directory)))
     return {
         "project_id": resolved.id,
         "directory": to_storage_path(real),
         "path": relative_subpath(resolved.directory, real),
     }
+
+
+class Resolver:
+    """``Project.resolve`` once per directory.
+
+    Resolving shells out to git, and a project can keep thousands of sessions
+    in one folder: resolving it per session kept a dry-run busy for minutes on
+    a real database.
+    """
+
+    def __init__(self, resolve=resolve_project) -> None:
+        self._resolve = resolve
+        self._cache: dict[str, ResolvedProject] = {}
+
+    def __call__(self, directory: str | Path) -> ResolvedProject:
+        key = comparable_path(directory)
+        if key not in self._cache:
+            self._cache[key] = self._resolve(directory)
+        return self._cache[key]
+
+
+def recorded_home(recorded: str | None, resolved: ResolvedProject, resolve: Resolver | None = None) -> Path | None:
+    """The folder a session returns to when its project is imported again, or ``None``.
+
+    A session recorded in a folder that still exists and still belongs to the
+    project being imported into goes back to that folder: OpenCode's session
+    list shows a session only in the directory it was recorded in (the TUI
+    picker asks for ``project`` + ``subpath``), so one placed at the project
+    root would move in the UI. Anything else — a folder that is gone, or a
+    session of another project — has no home here and lands in the target
+    directory.
+    """
+    if not recorded or not os.path.isdir(recorded):
+        return None
+    try:
+        home = (resolve or Resolver())(recorded)
+    except OSError:
+        return None
+    return Path(recorded) if home.id == resolved.id else None
+
+
+def import_destination(
+    resolved: ResolvedProject,
+    target: str | Path,
+    recorded: str | None,
+    resolve: Resolver | None = None,
+) -> tuple[ResolvedProject, Path]:
+    """``(resolved, directory)`` to insert a session with.
+
+    ``import project`` and the ``sync`` pull bring a project's sessions back, so
+    a session whose recorded folder is still part of the project returns there,
+    resolved the way that folder resolves (the same project, but ``path`` is
+    relative to that folder's worktree root). Otherwise the target directory.
+    ``import session`` does not use this: it means "exactly this directory".
+    """
+    home = recorded_home(recorded, resolved, resolve)
+    if home is None:
+        return resolved, Path(target)
+    return (resolve or Resolver())(home), home
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +536,7 @@ def insert_session_tree(
       0 for an empty session) so the next append cannot collide — the
       v1 ocsm gap that made imported sessions un-writable, not just invisible.
     """
-    check_v2_schema(conn)
+    check_v2_schema(conn, strict=True)
     session = dict(payload.get("session") or {})
     unknown = set(session) - set(SESSION_V2_COLUMNS)
     if unknown:
@@ -370,6 +557,7 @@ def insert_session_tree(
 
     seen_seqs: set[int] = set()
     prepared_messages = []
+    refs_by_message: dict[str, set[str]] = {}
     for message in messages:
         for column in ("id", "session_id", "type", "seq", "data"):
             if column not in message:
@@ -378,6 +566,7 @@ def insert_session_tree(
         if seq in seen_seqs:
             raise OcsmError(f"duplicate message seq {seq} in payload")
         seen_seqs.add(seq)
+        refs_by_message[message["id"]] = message_media_refs([message])
         prepared_messages.append({
             "id": message["id"],
             "session_id": session_id,
@@ -389,7 +578,7 @@ def insert_session_tree(
         })
 
     blob_rows = {b["hash"]: b for b in blobs}
-    missing = message_media_refs([{"data": json.loads(m["data"])} for m in prepared_messages]) - set(blob_rows)
+    missing = set().union(*refs_by_message.values()) - set(blob_rows)
     if missing:
         # References with no exported blob would dangle in the destination.
         raise OcsmError(f"payload references blobs that were not exported: {sorted(missing)}")
@@ -417,7 +606,9 @@ def insert_session_tree(
                 ),
             )
         for message in prepared_messages:
-            for ref in _MEDIA_REF.findall(message["data"]):
+            # SessionBlob.recordHashes (session/blob.ts:416-449): one blob_ref
+            # row per blob the stored row names, at the owning message's seq.
+            for ref in sorted(refs_by_message[message["id"]]):
                 conn.execute(
                     "INSERT OR IGNORE INTO blob_ref (session_id, message_id, hash, seq) VALUES (?, ?, ?, ?)",
                     (session_id, message["id"], ref, message["seq"]),
@@ -438,9 +629,10 @@ def move_session(
     resolved: ResolvedProject,
     target_directory: str | Path,
 ) -> dict:
-    """``SessionEvent.Moved`` projection (projector.ts:569-585): only the
+    """``SessionEvent.Moved`` projection (projector.ts:1025-1035): only the
     session placement columns change; message content keeps its recorded
     paths, exactly like OpenCode's own move."""
+    check_v2_schema(conn, strict=True)
     require_session(conn, session_id)
     place = placement(resolved, target_directory)
     _ensure_fk_pragma(conn)
@@ -475,7 +667,7 @@ _descendant_ids = descendant_ids
 def delete_session_tree_full(conn: sqlite3.Connection, session_id: str, *, recursive: bool = True) -> dict:
     """Full v2 delete, mirroring ``Session.remove`` + ``Bus.remove``:
 
-    1. ``job`` rows for the session (jobs.cancelSession, job.ts:491-500);
+    1. ``job`` rows for the session (jobs.cancelSession, job.ts:629);
     2. ``blob_ref`` rows plus blobs left unreferenced (SessionBlob.releaseSession);
     3. ``event`` + ``event_sequence`` rows (bus.remove);
     4. the ``session_v2`` row itself — child tables go via ON DELETE CASCADE.
@@ -483,6 +675,7 @@ def delete_session_tree_full(conn: sqlite3.Connection, session_id: str, *, recur
     The legacy v1 tables (``session``/``message``/``part``/``todo``) are NOT
     touched; OpenCode's own delete leaves them too.
     """
+    check_v2_schema(conn, strict=True)
     require_session(conn, session_id)
     ids = _descendant_ids(conn, session_id) if recursive else [session_id]
     counts = {"sessions": 0, "messages": 0, "parts": 0, "inbox": 0, "events": 0, "jobs": 0}
