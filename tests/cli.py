@@ -29,9 +29,10 @@ def modules() -> tuple:
     import ocsm.cmd_list as cmd_list
     import ocsm.cmd_move as cmd_move
     import ocsm.cmd_sync as cmd_sync
+    import ocsm.cmd_unarchive as cmd_unarchive
     import ocsm.common as common
 
-    return cli, common, cmd_etd, cmd_export, cmd_import, cmd_list, cmd_move, cmd_sync
+    return cli, common, cmd_etd, cmd_export, cmd_import, cmd_list, cmd_move, cmd_sync, cmd_unarchive
 
 
 @contextmanager

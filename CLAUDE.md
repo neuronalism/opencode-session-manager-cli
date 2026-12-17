@@ -26,6 +26,7 @@ migration itself is OpenCode's job, not ocsm's. v1-format export files
 - `uv run ocsm import project --from-dir <dir> --directory <dir> [--dry-run]` — batch import (parent chains resolved by deferring children); a restore — sessions return to the folders they were recorded in
 - `uv run ocsm move project --from <old-path-or-id> --to <new-dir> [--dry-run]` — re-place a project's sessions; each keeps its relative subdirectory (`<to>/<path>`, else the target root); sessions in a linked worktree that still belongs to the project stay there
 - `uv run ocsm sync project --project <path-or-id> [--on-conflict ask|newer|skip] [--no-delete] [-y] [--dry-run]`
+- `uv run ocsm unarchive sessions [--agent <name>]... [--by-agent] [--list] [--include-subagents] [--with-project] [--dry-run]` — clear `session_v2.time_archived` (root sessions by default)
 - `uv run ocsm export-then-delete session --from <id> --to <dir>|--to-project <path> [--dry-run]`
 - `uv run ocsm export-then-delete project --from <path-or-id> --to <dir> [--vacuum] [--dry-run]`
 - `uv run ocsm --db <path>` / `OCSM_DB_PATH` — custom database path
@@ -41,7 +42,7 @@ src/ocsm/
   queries.py     # v2 storage layer: ALL SQL lives here
   format.py      # rich output + markdown/json/raw serialization
   common.py      # console, confirmation gates, schema gate, shared export walker
-  cmd_list.py / cmd_export.py / cmd_import.py / cmd_move.py / cmd_sync.py / cmd_etd.py
+  cmd_list.py / cmd_export.py / cmd_import.py / cmd_move.py / cmd_sync.py / cmd_etd.py / cmd_unarchive.py
 tests/           # stdlib-only test scripts + v2db.py (2.4.5 DDL fixture) + cli.py (in-process CLI driver)
 ```
 
@@ -120,6 +121,23 @@ Writes go through the import pipeline; note each storage-layer call commits
 its own transaction (no cross-operation rollback — the timestamped backup is
 the recovery path).
 
+## Unarchive
+
+`unarchive sessions` clears `session_v2.time_archived` — OpenCode's whole
+archive state (a timestamp while archived, `NULL` while live); the session
+list shows only the live rows. Nothing else is written: placement, messages,
+blob refs and the project registration stay as they are. A **subagent** is a
+session with a `parent_id` and is never listed on its own, so the default
+selection is the root sessions; `--include-subagents` widens it, `--agent`
+and `--by-agent` narrow it (`--by-agent` groups by `session_v2.agent` and
+asks which groups to restore first), `--list` prints both kinds without
+writing. `--with-project` also clears `project.time_archived` for the
+selected sessions' projects — a restored session stays out of the sidebar
+while its project row is archived (`Project.persist` does the same when it
+resolves the folder again). Writes go through the shared pipeline (schema
+gate, backup, `verify_database`); `test_unarchive.py` covers the selection
+rules and the schema gate.
+
 ## Export-then-delete
 
 Exports first (always raw JSON; `--format markdown` adds markdown), verifies
@@ -144,7 +162,7 @@ directory of the project's newest root-level session (`cmd_etd._project_director
   `uv run python -I tests/test_<name>.py`. Never point a test at the real database.
   - `tests/v2db.py` — throwaway database with the OpenCode 2.4.5 DDL (`database/schema.gen.ts`), raw-payload fixtures.
   - `tests/cli.py` — drives the real `ocsm.cli.app` in-process with every console captured.
-  - `test_projectid.py` subpath forms · `test_project_identity.py` identity rules (unborn repositories, cached ids, path-derived ids) · `test_registry.py` project/worktree registration incl. the canonical-directory replacement of `Project.persist` · `test_project_ref.py` a project named by a directory that no longer exists · `test_move.py` where `move project` puts each session (subdirectories, linked worktrees, one resolution per directory) · `test_import_placement.py` where `import project` / the sync pull put a session back (recorded folder, gone folder, other project, worktree; `import session` stays exact) · `test_directory_scope.py` scope by folder and the refusal of a subdirectory where a project folder is expected · `test_media_refs.py` structural `media:` detection · `test_schema_check.py` schema gate (reads warn, writes refuse) · `test_etd_hint.py` the `Restore with:` line, executed for real · `test_markdown.py` markdown rendering.
+  - `test_projectid.py` subpath forms · `test_project_identity.py` identity rules (unborn repositories, cached ids, path-derived ids) · `test_registry.py` project/worktree registration incl. the canonical-directory replacement of `Project.persist` · `test_project_ref.py` a project named by a directory that no longer exists · `test_move.py` where `move project` puts each session (subdirectories, linked worktrees, one resolution per directory) · `test_import_placement.py` where `import project` / the sync pull put a session back (recorded folder, gone folder, other project, worktree; `import session` stays exact) · `test_directory_scope.py` scope by folder and the refusal of a subdirectory where a project folder is expected · `test_media_refs.py` structural `media:` detection · `test_schema_check.py` schema gate (reads warn, writes refuse) · `test_etd_hint.py` the `Restore with:` line, executed for real · `test_markdown.py` markdown rendering · `test_unarchive.py` unarchive selection (root-only default, subagent kind, `--agent`/`--by-agent`, `--with-project`, schema gate).
 - Synthetic DB: `uv run python -I .zcode/make_test_db.py <out.db> [--scratch-dir <dir>]` (untracked helper; real column lists, two live-resolved projects, parent/child sessions, todowrite snapshot).
 - Real-scale E2E (a working copy ONLY): `.zcode/integration_e2e.py --source-db <db>` copies the database you name — no default, the real one is never assumed — with `mode=ro` + `VACUUM INTO` (nothing is written to the source; pass a file copy unless you deliberately mean the live database). It covers verify/list/export/etd/import/move/sync-dry-run, then `opencode --standalone session list` from project dirs proves visibility and project-id agreement with the real binary. The default CLI mode attaches to the user's live background service, so always use `--standalone` on a sandboxed `XDG_*` tree when checking a copy.
 - Checking a claim against the real binary: run it `--standalone` inside a throwaway `XDG_DATA_HOME`/`HOME`/`OPENCODE_DB` tree and read the sandbox database afterwards — e.g. `session list` run from an unborn repository shows only the sessions filed under the directory hash.

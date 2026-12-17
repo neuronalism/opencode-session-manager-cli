@@ -8,6 +8,7 @@ A CLI tool for managing [OpenCode](https://github.com/opencode-ai/opencode) **2.
 - import raw JSON sessions (with sub-sessions) into the database,
 - export-then-delete sessions/projects safely, and
 - sync project-stored JSON sessions with the local database, allowing cross-device project synchronization.
+- unarchive sessions again (all at once, root sessions only, or picked by agent) when OpenCode's sidebar no longer shows them.
 
 Version 0.6.0 is a rewrite against the OpenCode **v2 storage schema**
 (`session_v2` / `session_message` / `worktree` / `event_sequence` / …),
@@ -22,6 +23,11 @@ can be addressed by a folder that no longer exists, `export directory` /
 `list session --directory` scope to one folder, markdown exports render every
 message type OpenCode records, and a database with columns ocsm does not know
 is refused before any write.
+
+Version 0.7.0 adds `ocsm unarchive sessions`: archived sessions are brought
+back into OpenCode's list — root sessions by default (a subagent is never
+listed on its own), optionally selected by agent or restored together with
+their project's archive flag.
 
 > [!NOTE]
 >
@@ -87,6 +93,22 @@ ocsm list session --directory <path>     # filter by the folder the sessions wer
 ocsm list session --flat                 # include subagent sessions (flat)
 ocsm list session --tree                 # include subagent sessions (tree)
 ```
+
+#### Unarchiving
+
+OpenCode hides archived sessions from its session list. The archive is the single `session_v2.time_archived` column (a timestamp while archived, `NULL` while live), so restoring a session is a one-column update — run through the same safety pipeline as every other write (schema gate, WAL checkpoint + timestamped backup, verification).
+
+```bash
+ocsm unarchive sessions                          # every archived root session
+ocsm unarchive sessions --list                   # what is archived: root/subagent, agent, title
+ocsm unarchive sessions --agent build            # only one agent (repeatable)
+ocsm unarchive sessions --by-agent               # pick the agent groups interactively first
+ocsm unarchive sessions --include-subagents      # subagent sessions too
+ocsm unarchive sessions --with-project           # also clear the project's archive flag
+ocsm unarchive sessions --dry-run                # show the plan, write nothing
+```
+
+A **subagent** is a session with a parent session (`session_v2.parent_id`): OpenCode never lists it on its own, it belongs to its root session — so root sessions are what the sidebar shows, and the default selection. `--list` prints both kinds, so you can see what is archived before deciding. A restored session can still stay hidden while its *project* is archived: `--with-project` clears that flag for the projects of the selected sessions (OpenCode's own `Project.persist` does the same when it resolves the folder again). Reload or restart OpenCode after the run — a running instance keeps its in-memory session list.
 
 #### Exporting
 

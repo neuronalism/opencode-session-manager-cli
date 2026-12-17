@@ -155,7 +155,7 @@ def list_sessions(
     *,
     project_id: str | None = None,
     directory: str | None = None,
-    include_archived: bool = True,
+    archived: bool | None = None,
     limit: int | None = None,
 ) -> list[dict]:
     """Session rows in OpenCode's list order: ``time_updated DESC, id DESC``
@@ -165,6 +165,10 @@ def list_sessions(
     OpenCode's session list shows when opened there — not the folders below
     it; it is :func:`storage_directory` form, compared without regard to case
     because a typed path may spell a folder differently than it is stored.
+
+    ``archived`` selects one archive state: ``False`` only live sessions,
+    ``True`` only archived ones, ``None`` (default) both. OpenCode's list
+    shows only ``time_archived IS NULL`` rows.
     """
     cols = ", ".join(SESSION_V2_COLUMNS)
     conditions, params = [], []
@@ -174,8 +178,8 @@ def list_sessions(
     if directory is not None:
         conditions.append("directory = ? COLLATE NOCASE")
         params.append(directory)
-    if not include_archived:
-        conditions.append("time_archived IS NULL")
+    if archived is not None:
+        conditions.append("time_archived IS NOT NULL" if archived else "time_archived IS NULL")
     sql = f"SELECT {cols} FROM session_v2"
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
@@ -644,6 +648,52 @@ def move_session(
             (place["project_id"], place["directory"], place["path"], session_id),
         )
     return require_session(conn, session_id)
+
+
+def unarchive_sessions(conn: sqlite3.Connection, session_ids: list[str]) -> int:
+    """Clear ``session_v2.time_archived`` for ``session_ids``; returns rows changed.
+
+    OpenCode's archive is the single ``time_archived`` column: a timestamp
+    while the session is archived, NULL while it is live, and the session list
+    shows only the live rows. Unarchiving therefore writes nothing else —
+    placement, messages, blob refs and the project registration stay exactly
+    as they are. One transaction; the caller takes the backup beforehand
+    (the shared write pipeline), so a failed run never needs a rollback.
+    """
+    check_v2_schema(conn, strict=True)
+    ids = list(dict.fromkeys(session_ids))
+    if not ids:
+        return 0
+    _ensure_fk_pragma(conn)
+    placeholders = ",".join("?" * len(ids))
+    with conn:
+        cur = conn.execute(
+            f"UPDATE session_v2 SET time_archived = NULL WHERE id IN ({placeholders})", ids
+        )
+    return cur.rowcount
+
+
+def unarchive_projects(conn: sqlite3.Connection, project_ids: list[str]) -> int:
+    """Clear ``project.time_archived`` for ``project_ids``; returns rows changed.
+
+    ``Project.persist`` unarchives a project when it is resolved again
+    (project.ts:173-186), but a read-only rescue — the project folder is gone,
+    or OpenCode is not started from it — needs the plain update. A restored
+    session stays out of the sidebar while its project row is still archived.
+    """
+    check_v2_schema(conn, strict=True)
+    ids = list(dict.fromkeys(project_ids))
+    if not ids:
+        return 0
+    _ensure_fk_pragma(conn)
+    placeholders = ",".join("?" * len(ids))
+    with conn:
+        cur = conn.execute(
+            f"UPDATE project SET time_archived = NULL"
+            f" WHERE time_archived IS NOT NULL AND id IN ({placeholders})",
+            ids,
+        )
+    return cur.rowcount
 
 
 def descendant_ids(conn: sqlite3.Connection, session_id: str) -> list[str]:
