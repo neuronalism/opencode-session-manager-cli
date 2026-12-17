@@ -1,4 +1,4 @@
-"""ocsm CLI assembly: the global ``--db`` option plus the six subapps.
+"""ocsm CLI assembly: the global ``--db`` option plus the seven subapps.
 
 All behavior lives in the ``cmd_*`` modules (each mounting its own typer app)
 on top of the v2 storage layer in :mod:`ocsm.queries`. OpenCode 2.x reads and
@@ -19,6 +19,7 @@ from ocsm.cmd_import import app as import_app
 from ocsm.cmd_list import app as list_app
 from ocsm.cmd_move import app as move_app
 from ocsm.cmd_sync import app as sync_app
+from ocsm.cmd_unarchive import app as unarchive_app
 from ocsm.common import console, open_db
 from ocsm.db import resolve_db_path
 from ocsm import queries
@@ -31,6 +32,7 @@ app.add_typer(import_app)
 app.add_typer(move_app)
 app.add_typer(sync_app)
 app.add_typer(etd_app)
+app.add_typer(unarchive_app)
 
 
 @app.callback()
